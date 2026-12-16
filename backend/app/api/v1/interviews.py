@@ -827,9 +827,12 @@ async def upload_proctoring_video(
         f.write(contents)
 
     video_url = f"/uploads/proctoring/{filename}"
-    interview.proctoring_video_url = video_url
+    current_urls = interview.proctoring_video_url or ""
+    new_urls = f"{current_urls},{video_url}" if current_urls else video_url
+
+    interview.proctoring_video_url = new_urls
     if interview.application:
-        interview.application.proctoring_video_url = video_url
+        interview.application.proctoring_video_url = new_urls
 
     await db.commit()
 

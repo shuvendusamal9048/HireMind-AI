@@ -115,14 +115,21 @@ export const CandidateInterview = () => {
         }
         setCameraActive(true);
 
-        // Start 1-Minute (60s) Proctoring Video Recording
+        // Start 1-Minute (60s) Proctoring Video Recording with cross-browser codec fallback
         try {
           recordedChunksRef.current = [];
-          const options = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
-            ? { mimeType: 'video/webm;codecs=vp8' }
-            : { mimeType: 'video/webm' };
-
-          const recorder = new MediaRecorder(mediaStream, options);
+          const candidateMimeTypes = [
+            'video/webm;codecs=vp8',
+            'video/webm;codecs=vp9',
+            'video/webm',
+            'video/mp4',
+          ];
+          const supportedMime = candidateMimeTypes.find(
+            (m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)
+          );
+          const recorder = supportedMime
+            ? new MediaRecorder(mediaStream, { mimeType: supportedMime })
+            : new MediaRecorder(mediaStream);
           mediaRecorderRef.current = recorder;
 
           recorder.ondataavailable = (event) => {
@@ -133,9 +140,11 @@ export const CandidateInterview = () => {
 
           recorder.onstop = async () => {
             if (recordedChunksRef.current.length > 0) {
-              const videoBlob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
+              const blobType = recorder.mimeType || supportedMime || 'video/webm';
+              const ext = blobType.includes('mp4') ? 'mp4' : 'webm';
+              const videoBlob = new Blob(recordedChunksRef.current, { type: blobType });
               const formData = new FormData();
-              formData.append('file', videoBlob, `proctoring_${id}.webm`);
+              formData.append('file', videoBlob, `proctoring_${id}.${ext}`);
               try {
                 await candidateInterviewService.uploadProctoringVideo(id, formData);
               } catch (e) {
@@ -169,6 +178,11 @@ export const CandidateInterview = () => {
           });
         } else {
           console.warn('Camera missing or HTTP context. Session proceeding in standard proctoring mode.');
+          candidateInterviewService.logEvent(
+            id,
+            'CAMERA_UNAVAILABLE',
+            `Webcam not active: ${err?.name || 'Unknown'} - ${err?.message || ''}`
+          );
         }
       }
     };
@@ -212,6 +226,16 @@ export const CandidateInterview = () => {
       console.warn('Capture screenshot error:', err);
     }
   };
+
+  // Ensure stream binds to <video> after loading spinner unmounts
+  useEffect(() => {
+    if (!loading && cameraActive && videoRef.current && streamRef.current) {
+      if (videoRef.current.srcObject !== streamRef.current) {
+        videoRef.current.srcObject = streamRef.current;
+      }
+      videoRef.current.play().catch(() => {});
+    }
+  }, [loading, cameraActive]);
 
   // Automatically take two proctoring screenshots when camera becomes active
   useEffect(() => {
@@ -606,9 +630,11 @@ export const CandidateInterview = () => {
 
       mediaRecorderRef.current.onstop = async () => {
         if (recordedChunksRef.current.length > 0) {
-          const videoBlob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
+          const blobType = mediaRecorderRef.current?.mimeType || 'video/webm';
+          const ext = blobType.includes('mp4') ? 'mp4' : 'webm';
+          const videoBlob = new Blob(recordedChunksRef.current, { type: blobType });
           const formData = new FormData();
-          formData.append('file', videoBlob, `proctoring_${id}.webm`);
+          formData.append('file', videoBlob, `proctoring_${id}.${ext}`);
           try {
             await candidateInterviewService.uploadProctoringVideo(id, formData);
           } catch (e) {
