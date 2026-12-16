@@ -35,6 +35,7 @@ class InterviewRepository:
         db,
         interview_id
     ):
+        from app.models.candidate_application import CandidateApplication
         result = await db.execute(
             select(Interview)
             .options(
@@ -42,7 +43,12 @@ class InterviewRepository:
                     Interview.questions
                 ),
                 selectinload(
+                    Interview.events
+                ),
+                selectinload(
                     Interview.application
+                ).selectinload(
+                    CandidateApplication.job
                 )
             )
             .where(
@@ -173,4 +179,4 @@ class InterviewRepository:
         )
 
         return result.scalars().all()
-
+

@@ -32,7 +32,7 @@ services:
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=12345
       - JWT_SECRET_KEY=supersecret
-      - FRONTEND_URL=${FRONTEND_URL:-http://16.171.129.143}
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - MAIL_USERNAME=${MAIL_USERNAME}
       - MAIL_PASSWORD=${MAIL_PASSWORD}
@@ -49,10 +49,7 @@ services:
     container_name: hiremind_frontend
     ports:
       - "80:80"
-      - "443:443"
       - "5173:80"
-    volumes:
-      - ./certs:/etc/nginx/ssl:ro
     depends_on:
       - backend
 

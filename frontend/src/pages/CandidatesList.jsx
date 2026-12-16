@@ -57,12 +57,14 @@ export const CandidatesList = () => {
     switch (status) {
       case 'Shortlisted':
       case 'SHORTLISTED':
+      case 'ROUND_2_SCHEDULED':
         return 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border-emerald-250 dark:border-emerald-800';
       case 'Interview Scheduled':
       case 'INTERVIEW_SCHEDULED':
         return 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-400 border-blue-250 dark:border-blue-800';
       case 'Rejected':
       case 'REJECTED':
+      case 'CHEATING_REJECTED':
         return 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-450 border-red-200 dark:border-red-800';
       default:
         return 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-350 border-slate-200 dark:border-slate-700';

@@ -119,7 +119,7 @@ export const CandidateInstructions = () => {
                 <span>Webcam & Multi-Person AI Proctoring</span>
               </div>
               <p className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed font-medium">
-                Your camera feed is monitored continuously. If <strong className="text-purple-800 dark:text-purple-200 font-extrabold">multiple persons appear in frame</strong>, cheating warnings trigger immediately.
+                Your camera feed is monitored continuously using AI vision. If <strong className="text-purple-800 dark:text-purple-200 font-extrabold">multiple persons appear in frame (max 3 warnings)</strong>, your exam will lock. Looking left or right also triggers proctoring warnings.
               </p>
             </div>
           </div>

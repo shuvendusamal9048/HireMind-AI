@@ -20,6 +20,16 @@ export const reportService = {
       return [];
     }
   },
+
+  allowReexam: async (interviewId) => {
+    const response = await api.post(`/interviews/${interviewId}/re-exam`);
+    return response.data;
+  },
+
+  submitDecision: async (interviewId, payload) => {
+    const response = await api.post(`/interviews/${interviewId}/decision`, payload);
+    return response.data;
+  },
 };
 
 export default reportService;

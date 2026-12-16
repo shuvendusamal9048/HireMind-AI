@@ -33,7 +33,14 @@ async def startup_db_migration():
             await conn.execute(text("ALTER TABLE companies ADD COLUMN IF NOT EXISTS approval_status VARCHAR DEFAULT 'APPROVED';"))
             await conn.execute(text("ALTER TABLE interviews ADD COLUMN IF NOT EXISTS proctoring_video_url VARCHAR;"))
             await conn.execute(text("ALTER TABLE candidate_applications ADD COLUMN IF NOT EXISTS proctoring_video_url VARCHAR;"))
-            print("Database startup migration executed successfully.")
+
+        # 3. Ensure new ApplicationStatus enum values exist in PostgreSQL
+        async with engine.connect() as raw_conn:
+            autocommit_conn = await raw_conn.execution_options(isolation_level="AUTOCOMMIT")
+            await autocommit_conn.execute(text("ALTER TYPE applicationstatus ADD VALUE IF NOT EXISTS 'CHEATING_REJECTED';"))
+            await autocommit_conn.execute(text("ALTER TYPE applicationstatus ADD VALUE IF NOT EXISTS 'ROUND_2_SCHEDULED';"))
+
+        print("Database startup migration executed successfully.")
     except Exception as e:
         print(f"Startup DB migration notice: {e}")
 

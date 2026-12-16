@@ -42,11 +42,21 @@ export const CandidateInterview = () => {
   const [tabSwitchCount, setTabSwitchCount] = useState(0);
   const [isTerminated, setIsTerminated] = useState(false);
   const [isCameraDenied, setIsCameraDenied] = useState(false);
+  const [lockReason, setLockReason] = useState('tab_switch'); // 'camera_denied' | 'tab_switch' | 'multi_person'
   const [multiPersonAlert, setMultiPersonAlert] = useState(false);
+  const [peopleCount, setPeopleCount] = useState(0);
+  const [multiPersonWarnings, setMultiPersonWarnings] = useState(0);
+  const [lookAwayWarnings, setLookAwayWarnings] = useState(0);
+  const [headDirection, setHeadDirection] = useState('CENTER');
+  const [lookAlert, setLookAlert] = useState(null); // 'LEFT' | 'RIGHT' | null
   const lastTabSwitchRef = useRef(0);
+  const lastMultiPersonWarnRef = useRef(0);
+  const lastLookWarnRef = useRef(0);
+  const isAnalyzingFrameRef = useRef(false);
 
   // Webcam stream & 1-minute video recorder references
   const videoRef = useRef(null);
+  const overlayCanvasRef = useRef(null);
   const streamRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const recordedChunksRef = useRef([]);
@@ -150,9 +160,13 @@ export const CandidateInterview = () => {
         // Only lock exam if user explicitly clicked "Block / Deny" on HTTPS context
         if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
           setIsCameraDenied(true);
+          setLockReason('camera_denied');
           setIsTerminated(true);
           toast.error('CAMERA PERMISSION DENIED: Examination terminated immediately!');
-          candidateInterviewService.finishInterview(id);
+          candidateInterviewService.finishInterview(id, {
+            terminated_for_cheating: true,
+            reason: 'Webcam permission denied',
+          });
         } else {
           console.warn('Camera missing or HTTP context. Session proceeding in standard proctoring mode.');
         }
@@ -233,13 +247,19 @@ export const CandidateInterview = () => {
         setTabSwitchCount((prev) => {
           const nextCount = prev + 1;
           if (nextCount >= 3) { // 3rd tab switch triggers immediate termination (Max 2 warnings allowed)
+            setLockReason('tab_switch');
             setIsTerminated(true);
             toast.error('Session terminated: Exceeded maximum 2 tab switching warnings!');
+            candidateInterviewService.logEvent(id, 'EXAM_LOCKED_TAB_SWITCH', 'Locked after 3 tab switch violations');
             if (streamRef.current) {
               streamRef.current.getTracks().forEach((track) => track.stop());
             }
-            candidateInterviewService.finishInterview(id);
+            candidateInterviewService.finishInterview(id, {
+              terminated_for_cheating: true,
+              reason: 'Exceeded tab switching limit (3 violations)',
+            });
           } else {
+            candidateInterviewService.logEvent(id, 'TAB_SWITCH_WARNING', `Tab switch warning ${nextCount}/2`);
             toast.error(`PROCTOR WARNING (${nextCount}/2): Tab switching detected! Exam will lock on 3rd violation.`, { duration: 5000 });
           }
           return nextCount;
@@ -253,29 +273,166 @@ export const CandidateInterview = () => {
     };
   }, [id, isTerminated]);
 
-  // Webcam Multi-Person Detection Interval
+  // OpenCV + YOLO Live Person Count & Left/Right Gaze Proctoring
   useEffect(() => {
     if (!cameraActive || isTerminated) return;
 
-    const faceCheckInterval = setInterval(async () => {
-      if (videoRef.current && 'FaceDetector' in window) {
-        try {
-          const detector = new window.FaceDetector();
-          const faces = await detector.detect(videoRef.current);
-          if (faces.length > 1) {
-            setMultiPersonAlert(true);
-            toast.error('CHEATING ALERT: Multiple people detected in camera view!');
-          } else {
-            setMultiPersonAlert(false);
-          }
-        } catch (e) {
-          // FaceDetector unsupported
-        }
-      }
-    }, 4000);
+    const captureCanvas = document.createElement('canvas');
 
+    const drawProctorOverlay = (data) => {
+      const canvas = overlayCanvasRef.current;
+      if (!canvas) return;
+      const frameW = data.frame_width || 640;
+      const frameH = data.frame_height || 480;
+      if (canvas.width !== frameW) canvas.width = frameW;
+      if (canvas.height !== frameH) canvas.height = frameH;
+
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, frameW, frameH);
+
+      const count = data.people_count ?? 0;
+      const dir = data.head_direction || 'CENTER';
+      const isMulti = count > 1;
+      const isLookingAway = dir === 'LEFT' || dir === 'RIGHT';
+
+      const personBoxes = data.person_boxes || [];
+      personBoxes.forEach((box, idx) => {
+        // Mirror X coordinate so square aligns with scale-x-[-1] video preview
+        const drawX = frameW - (box.x + box.w);
+        const drawY = box.y;
+
+        const strokeColor = isMulti ? '#f43f5e' : isLookingAway ? '#f59e0b' : '#10b981';
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(drawX, drawY, box.w, box.h);
+
+        // Label badge above/inside top-left of box
+        const label = `Person ${idx + 1} (${Math.round((box.confidence || 0) * 100)}%)`;
+        ctx.font = 'bold 13px monospace';
+        const textWidth = ctx.measureText(label).width;
+        const labelY = drawY > 22 ? drawY - 22 : drawY;
+        ctx.fillStyle = strokeColor;
+        ctx.fillRect(drawX, labelY, textWidth + 12, 20);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(label, drawX + 6, labelY + 14);
+      });
+
+      // Draw subtle face box for gaze tracking feedback
+      const faceBoxes = data.face_boxes || [];
+      faceBoxes.forEach((fBox) => {
+        const drawX = frameW - (fBox.x + fBox.w);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = isLookingAway ? '#fbbf24' : '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(drawX, fBox.y, fBox.w, fBox.h);
+        ctx.restore();
+      });
+    };
+
+    const runProctorCheck = async () => {
+      if (!videoRef.current || isAnalyzingFrameRef.current || isTerminated) return;
+      const video = videoRef.current;
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+
+      isAnalyzingFrameRef.current = true;
+      try {
+        captureCanvas.width = video.videoWidth;
+        captureCanvas.height = video.videoHeight;
+        const ctx = captureCanvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+
+        const blob = await new Promise((resolve) =>
+          captureCanvas.toBlob(resolve, 'image/jpeg', 0.75)
+        );
+        if (!blob) return;
+
+        const formData = new FormData();
+        formData.append('file', blob, `frame_${id}.jpg`);
+
+        const data = await candidateInterviewService.analyzeProctorFrame(id, formData);
+        if (!data) return;
+
+        drawProctorOverlay(data);
+
+        const count = data.people_count ?? 0;
+        const dir = data.head_direction || 'CENTER';
+        setPeopleCount(count);
+        setHeadDirection(dir);
+
+        const now = Date.now();
+
+        // 1. Multiple People Detection (3 Warnings -> Lock on 4th)
+        if (count > 1) {
+          setMultiPersonAlert(true);
+          if (now - lastMultiPersonWarnRef.current >= 4000) {
+            lastMultiPersonWarnRef.current = now;
+            setMultiPersonWarnings((prev) => {
+              const next = prev + 1;
+              if (next > 3) {
+                setLockReason('multi_person');
+                setIsTerminated(true);
+                toast.error('EXAM LOCKED: Multiple people detected after 3 warnings!', { duration: 6000 });
+                candidateInterviewService.logEvent(
+                  id,
+                  'EXAM_LOCKED_MULTI_PERSON',
+                  `Locked exam: ${count} people detected after 3 warnings`
+                );
+                if (streamRef.current) {
+                  streamRef.current.getTracks().forEach((track) => track.stop());
+                }
+                candidateInterviewService.finishInterview(id, {
+                  terminated_for_cheating: true,
+                  reason: `Multiple people detected in camera (${count} people after 3 warnings)`,
+                });
+              } else {
+                const msg =
+                  next === 3
+                    ? `FINAL WARNING (3/3): ${count} people detected in camera! Next detection will lock your exam.`
+                    : `PROCTOR WARNING (${next}/3): ${count} people detected! Only 1 person allowed.`;
+                toast.error(msg, { duration: 5000 });
+                candidateInterviewService.logEvent(
+                  id,
+                  'MULTI_PERSON_WARNING',
+                  `Warning ${next}/3: ${count} people detected`
+                );
+              }
+              return next;
+            });
+          }
+        } else {
+          setMultiPersonAlert(false);
+        }
+
+        // 2. Looking Left / Right Warning
+        if (dir === 'LEFT' || dir === 'RIGHT') {
+          setLookAlert(dir);
+          if (now - lastLookWarnRef.current >= 3500) {
+            lastLookWarnRef.current = now;
+            setLookAwayWarnings((prev) => prev + 1);
+            const label = dir === 'LEFT' ? 'Left' : 'Right';
+            toast.error(`PROCTOR WARNING: Looking ${label} detected! Keep your eyes on the screen.`, {
+              duration: 4000,
+            });
+            candidateInterviewService.logEvent(
+              id,
+              `LOOKING_${dir}`,
+              `Candidate detected looking ${label.toLowerCase()}`
+            );
+          }
+        } else {
+          setLookAlert(null);
+        }
+      } catch (err) {
+        console.warn('Proctor frame analysis notice:', err);
+      } finally {
+        isAnalyzingFrameRef.current = false;
+      }
+    };
+
+    const faceCheckInterval = setInterval(runProctorCheck, 1500);
     return () => clearInterval(faceCheckInterval);
-  }, [cameraActive, isTerminated]);
+  }, [cameraActive, id, isTerminated]);
 
   // Timer countdown
   useEffect(() => {
@@ -635,21 +792,31 @@ export const CandidateInterview = () => {
             </div>
             <div className="space-y-2">
               <h2 className="text-2xl font-black text-slate-900 dark:text-white">
-                {isCameraDenied ? 'Camera Access Required' : 'Assessment Locked'}
+                {lockReason === 'camera_denied' ? 'Camera Access Required' : 'Assessment Locked'}
               </h2>
               <p className="text-xs text-rose-600 dark:text-rose-400 font-bold uppercase tracking-wider">
-                {isCameraDenied ? 'Proctoring Permission Denied' : 'Exceeded Tab Switching Violation Limit'}
+                {lockReason === 'camera_denied'
+                  ? 'Proctoring Permission Denied'
+                  : lockReason === 'multi_person'
+                  ? 'Multiple Persons Violation (3 Warnings Exceeded)'
+                  : 'Exceeded Tab Switching Violation Limit'}
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed pt-2">
-                {isCameraDenied
+                {lockReason === 'camera_denied'
                   ? 'Your examination has been automatically terminated because webcam permission was denied. Proctored technical assessments strictly require active camera feed.'
+                  : lockReason === 'multi_person'
+                  ? 'Your examination has been automatically locked because multiple people were detected in your webcam feed after 3 proctoring warnings.'
                   : 'Your examination has been automatically locked due to repeated window switching violations (3 violations limit). Your assessment state has been recorded.'}
               </p>
             </div>
             <Button
               variant="primary"
               className="w-full py-3.5 bg-rose-600 hover:bg-rose-700 text-white font-bold border-0"
-              onClick={() => navigate(`/interview/${id}/completed`)}
+              onClick={() =>
+                navigate(`/interview/${id}/completed`, {
+                  state: { rejectedForCheating: true, lockReason },
+                })
+              }
             >
               Exit to Summary
             </Button>
@@ -896,18 +1063,35 @@ export const CandidateInterview = () => {
                   <Video className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   <span>AI Proctoring Feed</span>
                 </span>
-                <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono bg-emerald-50 dark:bg-emerald-950 px-2 py-0.5 rounded border border-emerald-200 dark:border-emerald-800">
-                  ACTIVE
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`text-[10px] font-mono px-2 py-0.5 rounded border font-bold ${
+                      peopleCount > 1
+                        ? 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950 border-rose-200 dark:border-rose-800'
+                        : peopleCount === 1
+                        ? 'text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950 border-emerald-200 dark:border-emerald-800'
+                        : 'text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950 border-amber-200 dark:border-amber-800'
+                    }`}
+                  >
+                    People: {peopleCount}
+                  </span>
+                  <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono bg-emerald-50 dark:bg-emerald-950 px-2 py-0.5 rounded border border-emerald-200 dark:border-emerald-800">
+                    YOLO LIVE
+                  </span>
+                </div>
               </div>
 
-              <div className="relative aspect-video rounded-2xl bg-slate-950 border border-slate-800 overflow-hidden shadow-inner flex items-center justify-center">
+              <div className="relative aspect-[4/3] rounded-2xl bg-slate-950 border border-slate-800 overflow-hidden shadow-inner flex items-center justify-center">
                 <video
                   ref={videoRef}
                   autoPlay
                   playsInline
                   muted
-                  className={`w-full h-full object-cover scale-x-[-1] ${cameraActive ? 'block' : 'hidden'}`}
+                  className={`w-full h-full object-fill scale-x-[-1] ${cameraActive ? 'block' : 'hidden'}`}
+                />
+                <canvas
+                  ref={overlayCanvasRef}
+                  className={`absolute inset-0 w-full h-full pointer-events-none ${cameraActive ? 'block' : 'hidden'}`}
                 />
                 {!cameraActive && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center text-xs text-slate-400 space-y-1.5 bg-slate-900/90">
@@ -917,11 +1101,39 @@ export const CandidateInterview = () => {
                   </div>
                 )}
                 {multiPersonAlert && (
-                  <div className="absolute inset-0 bg-rose-950/80 flex items-center justify-center p-2 text-center text-white text-xs font-bold gap-1 animate-pulse">
-                    <AlertTriangle className="w-4 h-4 text-amber-300" />
-                    <span>CHEATING ALERT: Multiple Persons!</span>
+                  <div className="absolute inset-x-0 bottom-0 bg-rose-950/90 py-1.5 px-2 text-center text-white text-[11px] font-bold flex items-center justify-center gap-1.5 animate-pulse">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    <span>ALERT: {peopleCount} People Detected! ({Math.min(multiPersonWarnings, 3)}/3 Warnings)</span>
                   </div>
                 )}
+                {!multiPersonAlert && lookAlert && (
+                  <div className="absolute inset-x-0 bottom-0 bg-amber-950/90 py-1.5 px-2 text-center text-amber-100 text-[11px] font-bold flex items-center justify-center gap-1.5 animate-pulse">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    <span>WARNING: Looking {lookAlert === 'LEFT' ? 'Left' : 'Right'} Detected!</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Proctoring Telemetry Counters */}
+              <div className="grid grid-cols-3 gap-2 text-[10px] font-mono">
+                <div className="px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center">
+                  <div className="text-slate-400">Multi-Person</div>
+                  <div className={`font-extrabold ${multiPersonWarnings > 0 ? 'text-rose-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {Math.min(multiPersonWarnings, 3)}/3 Warns
+                  </div>
+                </div>
+                <div className="px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center">
+                  <div className="text-slate-400">Gaze</div>
+                  <div className={`font-extrabold ${lookAlert ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {headDirection}
+                  </div>
+                </div>
+                <div className="px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-center">
+                  <div className="text-slate-400">Look-Away</div>
+                  <div className={`font-extrabold ${lookAwayWarnings > 0 ? 'text-amber-500' : 'text-slate-700 dark:text-slate-200'}`}>
+                    {lookAwayWarnings} Warns
+                  </div>
+                </div>
               </div>
             </div>
 

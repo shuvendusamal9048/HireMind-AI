@@ -229,9 +229,12 @@ export const candidateInterviewService = {
     }
   },
 
-  finishInterview: async (interview_id) => {
+  finishInterview: async (interview_id, options = {}) => {
     try {
-      const response = await api.post(`/interviews/${interview_id}/finish`);
+      const response = await api.post(`/interviews/${interview_id}/finish`, {
+        terminated_for_cheating: Boolean(options.terminated_for_cheating),
+        reason: options.reason || null,
+      });
       return response.data;
     } catch (err) {
       return { message: 'Interview finished' };
@@ -272,6 +275,27 @@ export const candidateInterviewService = {
     } catch (err) {
       console.warn('Screenshot upload error:', err);
       return { message: 'Screenshot upload completed' };
+    }
+  },
+
+  analyzeProctorFrame: async (interview_id, formData) => {
+    const response = await api.post(`/interviews/${interview_id}/proctor-frame`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 8000,
+    });
+    return response.data;
+  },
+
+  logEvent: async (interview_id, event_type, details = '') => {
+    try {
+      const response = await api.post(`/interviews/${interview_id}/event`, {
+        event_type,
+        details,
+      });
+      return response.data;
+    } catch (err) {
+      console.warn('Proctoring event log error:', err);
+      return null;
     }
   },
 };

@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
-import { motion } from 'framer-motion';
-import { FileText, Sparkles, User, Clock, CheckCircle2, Award, RefreshCw, AlertCircle } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import {
+  FileText, Sparkles, User, Clock, CheckCircle2, RefreshCw,
+  ShieldAlert, RotateCcw, XCircle, Calendar, MapPin, X
+} from 'lucide-react';
+import toast from 'react-hot-toast';
 import Card, { CardHeader } from '../components/Card';
 import Button from '../components/Button';
 import ReportCard from '../components/ReportCard';
@@ -17,18 +21,30 @@ export const ReportsList = () => {
   const [reportData, setReportData] = useState(null);
   const [questionsData, setQuestionsData] = useState([]);
 
-  // 1. Fetch completed interviews
+  // HR Actions & Round 2 Modal State
+  const [actionLoading, setActionLoading] = useState(false);
+  const [isRound2ModalOpen, setIsRound2ModalOpen] = useState(false);
+  const [round2Form, setRound2Form] = useState({ date: '', time: '', venue: '' });
+
+  // 1. Fetch completed or cheating-rejected interviews
   const fetchInterviewsList = async () => {
     setLoadingList(true);
     try {
       const allInterviews = await candidateInterviewService.getScheduledInterviews();
-      // Filter for completed interviews only
       const completed = (allInterviews || []).filter(
-        (i) => i.status === 'COMPLETED' || i.is_completed === true
+        (i) =>
+          i.status === 'COMPLETED' ||
+          i.status === 'CHEATING_REJECTED' ||
+          i.is_completed === true
       );
       setCompletedInterviews(completed);
       if (completed.length > 0) {
-        setSelectedInterviewId((prev) => prev || completed[0].id);
+        setSelectedInterviewId((prev) => {
+          const stillExists = completed.some((c) => c.id === prev);
+          return stillExists ? prev : completed[0].id;
+        });
+      } else {
+        setSelectedInterviewId('');
       }
     } catch (err) {
       console.warn('Error fetching interviews list for reports:', err);
@@ -42,34 +58,107 @@ export const ReportsList = () => {
     fetchInterviewsList();
   }, []);
 
-  // 2. Fetch specific report details when an interview is selected
-  useEffect(() => {
-    if (!selectedInterviewId) {
+  const loadReportDetails = async (interviewId) => {
+    if (!interviewId) {
       setReportData(null);
       setQuestionsData([]);
       return;
     }
+    setLoadingReport(true);
+    try {
+      const [report, questions] = await Promise.all([
+        reportService.getReport(interviewId),
+        reportService.getReportQuestions(interviewId),
+      ]);
+      setReportData(report);
+      setQuestionsData(questions || []);
+    } catch (err) {
+      console.error('Error loading report details:', err);
+      setReportData(null);
+      setQuestionsData([]);
+    } finally {
+      setLoadingReport(false);
+    }
+  };
 
-    const loadReportDetails = async () => {
-      setLoadingReport(true);
-      try {
-        const [report, questions] = await Promise.all([
-          reportService.getReport(selectedInterviewId),
-          reportService.getReportQuestions(selectedInterviewId),
-        ]);
-        setReportData(report);
-        setQuestionsData(questions || []);
-      } catch (err) {
-        console.error('Error loading report details:', err);
-        setReportData(null);
-        setQuestionsData([]);
-      } finally {
-        setLoadingReport(false);
-      }
-    };
-
-    loadReportDetails();
+  // 2. Fetch specific report details when an interview is selected
+  useEffect(() => {
+    loadReportDetails(selectedInterviewId);
   }, [selectedInterviewId]);
+
+  const handleAllowReexam = async () => {
+    if (!selectedInterviewId) return;
+    setActionLoading(true);
+    try {
+      const res = await reportService.allowReexam(selectedInterviewId);
+      if (res?.email_sent === false) {
+        toast.error(res.message || 'Re-exam enabled, but email failed to send.');
+      } else {
+        toast.success(res?.message || 'Re-exam enabled and email sent to candidate.');
+      }
+      await fetchInterviewsList();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Failed to enable re-exam.');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleRejectCandidate = async () => {
+    if (!selectedInterviewId) return;
+    setActionLoading(true);
+    try {
+      const res = await reportService.submitDecision(selectedInterviewId, {
+        decision: 'REJECT',
+      });
+      if (res?.email_sent === false) {
+        toast.error(res.message || 'Candidate rejected, but email failed to send.');
+      } else {
+        toast.success(res?.message || 'Candidate rejected and email sent.');
+      }
+      await loadReportDetails(selectedInterviewId);
+      await fetchInterviewsList();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Failed to reject candidate.');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleRound2Submit = async (e) => {
+    e.preventDefault();
+    if (!round2Form.date || !round2Form.time || !round2Form.venue.trim()) {
+      toast.error('Please enter Date, Time, and Venue.');
+      return;
+    }
+
+    setActionLoading(true);
+    try {
+      const res = await reportService.submitDecision(selectedInterviewId, {
+        decision: 'SHORTLIST_ROUND_2',
+        date: round2Form.date,
+        time: round2Form.time,
+        venue: round2Form.venue.trim(),
+      });
+      if (res?.email_sent === false) {
+        toast.error(res.message || 'Shortlisted for Round 2, but email failed to send.');
+      } else {
+        toast.success(res?.message || 'Shortlisted for Round 2 and email sent!');
+      }
+      setIsRound2ModalOpen(false);
+      setRound2Form({ date: '', time: '', venue: '' });
+      await loadReportDetails(selectedInterviewId);
+      await fetchInterviewsList();
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Failed to shortlist for Round 2.');
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const isCheatingRejected =
+    Boolean(reportData?.terminated_for_cheating) ||
+    reportData?.status === 'CHEATING_REJECTED';
 
   return (
     <div className="space-y-6">
@@ -83,7 +172,7 @@ export const ReportsList = () => {
             </span>
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Detailed candidate scorecards, technical answers, and AI feedback critiques
+            Detailed candidate scorecards, proctoring status, and Round 2 shortlisting
           </p>
         </div>
 
@@ -102,6 +191,7 @@ export const ReportsList = () => {
                 {completedInterviews.map((cand) => (
                   <option key={cand.id} value={cand.id}>
                     {cand.candidate_name} — {cand.job_title}
+                    {cand.status === 'CHEATING_REJECTED' ? ' [Rejected for Cheating]' : ''}
                   </option>
                 ))}
               </select>
@@ -139,8 +229,106 @@ export const ReportsList = () => {
           <div className="h-40 w-full rounded-3xl skeleton-shimmer" />
           <div className="h-64 w-full rounded-3xl skeleton-shimmer" />
         </div>
+      ) : isCheatingRejected ? (
+        /* CHEATING REJECTED VIEW: ONLY show Rejected for Cheating + Re-Exam Option */
+        <Card className="p-8 sm:p-10 border-2 border-rose-300 dark:border-rose-800 bg-rose-50/40 dark:bg-rose-950/20 text-center space-y-6 max-w-2xl mx-auto">
+          <div className="w-20 h-20 rounded-full bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400 mx-auto flex items-center justify-center border border-rose-300 dark:border-rose-800 shadow-md">
+            <ShieldAlert className="w-10 h-10" />
+          </div>
+
+          <div className="space-y-2">
+            <span className="inline-block px-3 py-1 rounded-full text-[11px] font-extrabold uppercase tracking-wider bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-700">
+              Rejected for Cheating
+            </span>
+            <h3 className="text-2xl font-black text-slate-900 dark:text-white">
+              {reportData?.candidate_name} — {reportData?.job_title}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 max-w-md mx-auto leading-relaxed">
+              {reportData?.report || 'This assessment was automatically terminated due to proctoring cheating violations.'}
+            </p>
+          </div>
+
+          {Array.isArray(reportData?.cheating_events) && reportData.cheating_events.length > 0 && (
+            <div className="text-left p-4 rounded-2xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/70 space-y-2">
+              <p className="text-[11px] font-extrabold text-rose-600 dark:text-rose-400 uppercase tracking-wider">
+                Recorded Proctoring Violations ({reportData.cheating_events.length})
+              </p>
+              <div className="max-h-40 overflow-y-auto space-y-1.5 text-xs font-mono">
+                {reportData.cheating_events.map((ev, idx) => (
+                  <div key={idx} className="flex items-start justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800 last:border-0">
+                    <span className="font-bold text-rose-600 dark:text-rose-400">{ev.event_type}</span>
+                    <span className="text-slate-600 dark:text-slate-300 flex-1 text-right">{ev.details}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="pt-2">
+            <Button
+              variant="primary"
+              size="md"
+              icon={RotateCcw}
+              onClick={handleAllowReexam}
+              isLoading={actionLoading}
+              className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold border-0 px-6"
+            >
+              Allow Again Exam (Reset & Send Email)
+            </Button>
+          </div>
+        </Card>
       ) : (
         <>
+          {/* HR Decision Bar for Successful Exam */}
+          <Card className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  {reportData?.candidate_name || 'Candidate'} — {reportData?.job_title}
+                </h3>
+                {reportData?.application_status && (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${
+                      reportData.application_status === 'ROUND_2_SCHEDULED'
+                        ? 'bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
+                        : reportData.application_status === 'REJECTED'
+                        ? 'bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-800'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {reportData.application_status}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {reportData?.candidate_email} • Review scorecards below and send final Round 1 decision
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              <Button
+                variant="outline"
+                size="sm"
+                icon={XCircle}
+                onClick={handleRejectCandidate}
+                isLoading={actionLoading}
+                className="text-rose-600 border-rose-200 hover:bg-rose-50 dark:border-rose-800 dark:hover:bg-rose-950/50 font-bold"
+              >
+                Reject
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={CheckCircle2}
+                onClick={() => setIsRound2ModalOpen(true)}
+                isLoading={actionLoading}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold border-0"
+              >
+                Shortlist for Round 2
+              </Button>
+            </div>
+          </Card>
+
           {/* Executive Score Cards */}
           <ReportCard report={reportData} />
 
@@ -264,6 +452,102 @@ export const ReportsList = () => {
           </div>
         </>
       )}
+
+      {/* Shortlist for Round 2 Modal (Date, Time, Venue) */}
+      <AnimatePresence>
+        {isRound2ModalOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+            >
+              <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                    Shortlist for Round 2
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Send Round 2 schedule to {reportData?.candidate_name}
+                  </p>
+                </div>
+                <button
+                  onClick={() => setIsRound2ModalOpen(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleRound2Submit} className="p-6 space-y-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>Interview Date</span>
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={round2Form.date}
+                    onChange={(e) => setRound2Form({ ...round2Form, date: e.target.value })}
+                    className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>Interview Time</span>
+                  </label>
+                  <input
+                    type="time"
+                    required
+                    value={round2Form.time}
+                    onChange={(e) => setRound2Form({ ...round2Form, time: e.target.value })}
+                    className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>Venue / Meeting Link</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Conference Room B or https://meet.google.com/..."
+                    value={round2Form.venue}
+                    onChange={(e) => setRound2Form({ ...round2Form, venue: e.target.value })}
+                    className="w-full px-3.5 py-2.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white outline-none focus:border-emerald-500"
+                  />
+                </div>
+
+                <div className="pt-2 flex items-center justify-end gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setIsRound2ModalOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    isLoading={actionLoading}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold border-0"
+                  >
+                    Confirm & Send Mail
+                  </Button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

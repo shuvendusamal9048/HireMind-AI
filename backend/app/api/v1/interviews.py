@@ -1,8 +1,12 @@
+from typing import Optional
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
+    Body,
     Depends,
     HTTPException
 )
+from pydantic import BaseModel
 from app.schemas.interview_login_schema import (
     InterviewLoginRequest
 )
@@ -63,6 +67,8 @@ async def get_company_interviews(
         job_title = app.job.title if (app and hasattr(app, "job") and app.job) else "Software Position"
         data.append({
             "id": str(it.id),
+            "application_id": str(app.id) if app else None,
+            "application_status": app.status if app else None,
             "candidate_name": app.candidate_name if app else "Candidate",
             "job_title": job_title,
             "email": app.email if app else "",
@@ -70,7 +76,8 @@ async def get_company_interviews(
             "password": it.candidate_password or "N/A",
             "scheduled_at": app.interview_date.isoformat() if (app and app.interview_date) else it.created_at.isoformat(),
             "interviewer": app.interviewer_name if (app and app.interviewer_name) else "AI Host",
-            "status": "SCHEDULED" if not it.is_completed else "COMPLETED"
+            "is_completed": bool(it.is_completed),
+            "status": (it.status or "COMPLETED") if it.is_completed else "SCHEDULED"
         })
 
     return data
@@ -228,9 +235,29 @@ async def get_report(
             detail="Interview not found"
         )
 
+    app = interview.application
+    events = sorted(
+        interview.events or [],
+        key=lambda e: e.created_at or datetime.min,
+    )
+
     return {
         "interview_id":
             interview.id,
+        "status":
+            interview.status,
+        "terminated_for_cheating":
+            interview.status == "CHEATING_REJECTED",
+        "application_id":
+            str(interview.application_id),
+        "application_status":
+            app.status if app else None,
+        "candidate_name":
+            app.candidate_name if app else "Candidate",
+        "candidate_email":
+            app.email if app else "",
+        "job_title":
+            app.job.title if (app and getattr(app, "job", None)) else "Technical Position",
         "overall_score":
             interview.overall_score,
         "technical_score":
@@ -242,7 +269,15 @@ async def get_report(
         "recommendation":
             interview.recommendation,
         "report":
-            interview.report
+            interview.report,
+        "cheating_events": [
+            {
+                "event_type": e.event_type,
+                "details": e.details,
+                "created_at": e.created_at.isoformat() if e.created_at else None,
+            }
+            for e in events
+        ],
     }
 @router.post(
     "/login"
@@ -270,6 +305,12 @@ async def login(
         raise HTTPException(
             status_code=401,
             detail="Invalid interview access code or candidate password."
+        )
+
+    if interview.status == "CHEATING_REJECTED":
+        raise HTTPException(
+            status_code=400,
+            detail="Your exam was locked due to proctoring violations. Contact HR for re-exam approval."
         )
 
     if interview.is_completed:
@@ -378,11 +419,24 @@ async def get_progress(
             answered
     }
 
+class InterviewFinishRequest(BaseModel):
+    terminated_for_cheating: bool = False
+    reason: Optional[str] = None
+
+
+class InterviewDecisionRequest(BaseModel):
+    decision: str
+    date: Optional[str] = None
+    time: Optional[str] = None
+    venue: Optional[str] = None
+
+
 @router.post(
     "/{interview_id}/finish"
 )
 async def finish(
     interview_id: str,
+    request: Optional[InterviewFinishRequest] = Body(default=None),
     db: AsyncSession = Depends(
         get_db
     )
@@ -402,22 +456,199 @@ async def finish(
             detail="Interview not found"
         )
 
-    if interview.is_completed:
+    is_cheating = bool(request and request.terminated_for_cheating)
+
+    if interview.is_completed and not is_cheating:
         return {
             "message":
                 "Interview already completed"
         }
 
     interview.is_completed = True
-    interview.status = "COMPLETED"
     interview.ended_at = datetime.utcnow()
+
+    if is_cheating:
+        reason_text = (request.reason if request and request.reason else "Proctoring violation")
+        interview.status = "CHEATING_REJECTED"
+        interview.recommendation = "REJECTED_CHEATING"
+        interview.report = f"Rejected for cheating: {reason_text}"
+        if interview.application:
+            interview.application.status = "CHEATING_REJECTED"
+            interview.application.is_shortlisted = False
+    else:
+        interview.status = "COMPLETED"
 
     await db.commit()
 
     return {
         "message":
-            "Interview finished"
+            "Interview terminated for cheating" if is_cheating else "Interview finished",
+        "status": interview.status,
     }
+
+
+@router.post("/{interview_id}/re-exam")
+async def allow_reexam(
+    interview_id: str,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    from app.services.email_service import EmailService
+
+    interview = await InterviewRepository.get_by_id(db, interview_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+
+    interview.is_completed = False
+    interview.is_started = False
+    interview.status = "PENDING"
+    interview.started_at = None
+    interview.ended_at = None
+    interview.technical_score = None
+    interview.communication_score = None
+    interview.confidence_score = None
+    interview.overall_score = None
+    interview.recommendation = None
+    interview.report = None
+
+    for q in interview.questions or []:
+        q.answer = None
+        q.score = None
+        q.feedback = None
+
+    if interview.application:
+        interview.application.status = "INTERVIEW_SCHEDULED"
+
+    await InterviewRepository.add_event(
+        db,
+        interview.id,
+        "RE_EXAM_GRANTED",
+        "HR reset the exam and granted another attempt.",
+    )
+
+    await db.commit()
+
+    app = interview.application
+    email_sent = False
+    recipient_email = app.email if app else ""
+    if app and app.email:
+        job_title = app.job.title if getattr(app, "job", None) else "Technical Position"
+        email_sent = await EmailService.send_reexam_email(
+            app.email,
+            app.candidate_name,
+            job_title,
+            interview.interview_code or "",
+            interview.candidate_password or "",
+        )
+
+    return {
+        "message": (
+            f"Re-exam granted and notification email sent to {recipient_email}."
+            if email_sent
+            else "Re-exam granted, but email delivery failed. Check backend logs."
+        ),
+        "status": interview.status,
+        "email_sent": email_sent,
+        "recipient_email": recipient_email,
+    }
+
+
+@router.post("/{interview_id}/decision")
+async def hr_interview_decision(
+    interview_id: str,
+    request: InterviewDecisionRequest,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    from app.services.email_service import EmailService
+
+    interview = await InterviewRepository.get_by_id(db, interview_id)
+    if not interview:
+        raise HTTPException(status_code=404, detail="Interview not found")
+
+    app = interview.application
+    if not app:
+        raise HTTPException(status_code=404, detail="Candidate application not found")
+
+    job_title = app.job.title if getattr(app, "job", None) else "Technical Position"
+    decision = request.decision.strip().upper()
+
+    if decision == "REJECT":
+        app.status = "REJECTED"
+        app.is_shortlisted = False
+        interview.recommendation = "REJECTED_BY_HR"
+        await InterviewRepository.add_event(
+            db,
+            interview.id,
+            "HR_REJECTED",
+            "Candidate rejected by HR after reviewing interview report.",
+        )
+        await db.commit()
+
+        email_sent = False
+        if app.email:
+            email_sent = await EmailService.send_rejection_email(
+                app.email,
+                app.candidate_name,
+                job_title,
+            )
+
+        return {
+            "message": (
+                f"Candidate rejected and rejection email sent to {app.email}."
+                if email_sent
+                else "Candidate rejected, but email delivery failed. Check backend logs."
+            ),
+            "application_status": app.status,
+            "recommendation": interview.recommendation,
+            "email_sent": email_sent,
+            "recipient_email": app.email or "",
+        }
+
+    if decision == "SHORTLIST_ROUND_2":
+        if not request.date or not request.time or not request.venue:
+            raise HTTPException(
+                status_code=400,
+                detail="Date, time, and venue are required for Round 2 shortlisting.",
+            )
+
+        app.status = "ROUND_2_SCHEDULED"
+        app.is_shortlisted = True
+        interview.recommendation = "SHORTLISTED_ROUND_2"
+        await InterviewRepository.add_event(
+            db,
+            interview.id,
+            "ROUND_2_SHORTLISTED",
+            f"Date: {request.date}, Time: {request.time}, Venue: {request.venue}",
+        )
+        await db.commit()
+
+        email_sent = False
+        if app.email:
+            email_sent = await EmailService.send_round2_shortlist_email(
+                app.email,
+                app.candidate_name,
+                job_title,
+                request.date,
+                request.time,
+                request.venue,
+            )
+
+        return {
+            "message": (
+                f"Candidate shortlisted for Round 2 and invitation email sent to {app.email}."
+                if email_sent
+                else "Candidate shortlisted for Round 2, but email delivery failed. Check backend logs."
+            ),
+            "application_status": app.status,
+            "recommendation": interview.recommendation,
+            "email_sent": email_sent,
+            "recipient_email": app.email or "",
+        }
+
+    raise HTTPException(status_code=400, detail="Unsupported decision value")
 
 @router.post(
     "/{interview_id}/submit"
@@ -648,3 +879,27 @@ async def upload_screenshot(
         "message": "Screenshot uploaded successfully",
         "screenshot_url": screenshot_url
     }
+
+
+@router.post("/{interview_id}/proctor-frame")
+async def analyze_proctor_frame(
+    interview_id: str,
+    file: UploadFile = File(...),
+):
+    import asyncio
+    from app.services.proctoring_ai_service import ProctoringAIService
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Empty frame uploaded")
+
+    try:
+        result = await asyncio.to_thread(
+            ProctoringAIService.analyze_frame,
+            contents,
+        )
+        return result
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Frame analysis error: {e}")
